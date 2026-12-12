@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>基金投资工具 v20260830.1400</title>
+    <title>基金投资工具 v20261207.1210</title>
     <!-- 依赖库 -->
     <script src="js/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
@@ -13,26 +13,47 @@
 </head>
 <body class="bg-gray-50 min-h-screen p-6">
     <div class="max-w-6xl mx-auto">
-        <!-- 顶部标题栏：标题 + 项目与报告 + 模式切换 -->
-        <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
-            <h1 class="text-3xl font-bold text-gray-800">基金投资工具</h1>
-                <!-- 项目与报告工具栏 -->
-                <div class="flex flex-wrap items-center gap-3 p-3 bg-blue-50 rounded-lg border border-blue-200">
-                    <span class="text-xs text-gray-500">导出项目含全部基准，可一键还原并自动回测</span>
-                    <span class="text-sm font-medium text-blue-700">项目与报告：</span>
-                    <button id="importProjectBtn" style="filter: saturate(0.5);" class="bg-indigo-600 text-white px-4 py-2 rounded-lg hover:bg-indigo-700 transition text-sm font-medium">⬇️导入项目</button>
-                    <button id="exportProjectBtn" style="filter: saturate(0.5);" class="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition text-sm font-medium">⬆️导出项目</button>
+        <!-- 顶部标题栏：第一行「标题 + 项目与报告（右对齐）」，第二行「模式切换 + 导出状态提示」 -->
+        <div class="mb-6 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-3 md:flex-nowrap">
+                <h1 class="text-3xl font-bold text-gray-800 shrink-0 whitespace-nowrap">基金投资工具</h1>
+                <!-- 项目与报告工具栏（不折行，超宽时横向滚动） -->
+                <div class="ml-auto flex min-w-0 max-w-full flex-nowrap items-center gap-2 p-2 bg-blue-50 rounded-lg border border-blue-200 overflow-x-auto">
+                    <span class="hidden lg:inline shrink-0 max-w-[14rem] truncate text-xs text-gray-500" title="导出项目含全部基准，可一键还原并自动回测">导出项目含全部基准，可一键还原并自动回测</span>
+                    <span class="shrink-0 whitespace-nowrap text-sm font-medium text-blue-700">项目与报告：</span>
+                    <button id="importProjectBtn" style="filter: saturate(0.5);" class="shrink-0 whitespace-nowrap bg-indigo-600 text-white px-3 py-1.5 rounded-lg hover:bg-indigo-700 transition text-sm font-medium">⬇️导入项目</button>
+                    <button id="exportProjectBtn" style="filter: saturate(0.5);" class="shrink-0 whitespace-nowrap bg-blue-600 text-white px-3 py-1.5 rounded-lg hover:bg-blue-700 transition text-sm font-medium">⬆️导出项目</button>
                     <input type="file" id="importProjectFile" accept=".json" class="hidden">
-                    <button id="reportHtmlBtn" style="filter: saturate(0.5);" class="bg-emerald-600 text-white px-4 py-2 rounded-lg hover:bg-emerald-700 transition text-sm font-medium">📄导出报告(HTML)</button>
-                    
+                    <button id="reportHtmlBtn" style="filter: saturate(0.5);" class="shrink-0 whitespace-nowrap bg-emerald-600 text-white px-3 py-1.5 rounded-lg hover:bg-emerald-700 transition text-sm font-medium">📄导出报告(HTML)</button>
+                    <button id="exportDirBtn" style="filter: saturate(0.5);" class="shrink-0 whitespace-nowrap bg-sky-600 text-white px-3 py-1.5 rounded-lg hover:bg-sky-700 transition text-sm font-medium flex items-center gap-2" title="管理导出目标目录">📂 目标目录<span id="exportDirBtnName" class="inline-block min-w-0 max-w-[7rem] truncate align-middle px-2 py-0.5 rounded-full bg-white/25 text-xs font-normal">未设置</span></button>
                 </div>
-            <div class="flex flex-wrap items-center gap-4">
+            </div>
+            <div class="flex flex-wrap items-center gap-3">
                 <!-- 顶层模式切换：一体化分段控件 -->
                 <div class="inline-flex p-1 bg-gray-100 rounded-lg">
                     <button id="modeCombo" onclick="setMode('combo')" class="px-5 py-2 rounded-md font-medium transition bg-white text-indigo-700 shadow-sm">模拟组合回测</button>
                     <button id="modeStrategy" onclick="setMode('sc')" class="px-5 py-2 rounded-md font-medium transition text-gray-600 hover:text-gray-800">定投策略比较</button>
                     <button id="modeValuation" onclick="setMode('valuation')" class="px-5 py-2 rounded-md font-medium transition text-gray-600 hover:text-gray-800">指数估值比较</button>
                 </div>
+                <!-- 导出结果状态提示：靠右、超长省略、4 秒后自动隐藏 -->
+                <span id="exportStatusText" class="hidden ml-auto min-w-0 max-w-[46ch] truncate text-xs leading-snug"></span>
+            </div>
+        </div>
+
+        <!-- 导出目标目录管理面板（默认收起，由工具栏「📂 目标目录」按钮切换） -->
+        <div id="exportDirPanel" class="hidden bg-white p-4 rounded-xl border border-blue-200 shadow-sm mb-6">
+            <div class="flex items-center justify-between mb-2">
+                <h3 class="text-sm font-semibold text-gray-700 flex items-center gap-2">
+                    📂 目标目录管理
+                    <span class="text-xs font-normal text-gray-400">导出项目与报告默认写入默认目录</span>
+                </h3>
+                <button id="exportDirCloseBtn" class="text-sm text-gray-500 hover:text-gray-700 px-2 py-1 rounded border transition select-none" title="收起面板">▲ 收起</button>
+            </div>
+            <p id="exportDirHint" class="text-xs text-gray-400 mb-3">目录授权仅对当前浏览器有效，清除缓存或更换浏览器后需重新添加；导出时会自动申请写入权限。</p>
+            <div id="exportDirList" class="space-y-2 mb-3"></div>
+            <div class="flex flex-wrap items-center gap-3">
+                <button id="addExportDirBtn" class="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition text-sm font-medium">+ 添加目录</button>
+                <span id="exportDirEnvHint" class="text-xs text-amber-600"></span>
             </div>
         </div>
 
