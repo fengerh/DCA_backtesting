@@ -78,8 +78,343 @@ function collectValuationState() {
     };
 }
 
+// ==================== 导出目标目录管理 ====================
+// 浏览器只能通过 File System Access API 直接写入本机文件夹；
+// 目录句柄（FileSystemDirectoryHandle）必须存 IndexedDB，重新打开页面后需重新申请写权限。
+// 不支持的环境（http:// 非 localhost、旧浏览器、部分 file:// 场景）自动降级为普通下载。
+
+let exportDirsCache = [];        // [{ id, name, handle, isDefault, addedAt }]
+let exportDirsLoaded = false;
+let exportDirStatusTimer = null;
+
+// 能力探测：File System Access API 需要安全上下文 + 目录选择器
+function isFsAccessSupported() {
+    return (window.isSecureContext !== false) && typeof window.showDirectoryPicker === 'function';
+}
+
+// 读取已登记目录（缓存优先）
+async function loadExportDirs(force) {
+    if (exportDirsLoaded && !force) return exportDirsCache;
+    let rows = [];
+    try { rows = await db.exportDirs.toArray(); }
+    catch (e) { console.warn('[导出目录] 读取列表失败', e); rows = []; }
+    rows.sort(function (a, b) { return (a.addedAt || 0) - (b.addedAt || 0); });
+    exportDirsCache = rows;
+    exportDirsLoaded = true;
+    return rows;
+}
+
+// 当前默认目录（无默认标记时取列表第一个）
+function getDefaultExportDir() {
+    const list = exportDirsCache || [];
+    if (list.length === 0) return null;
+    for (let i = 0; i < list.length; i++) { if (list[i].isDefault == 1) return list[i]; }
+    return list[0] || null;
+}
+
+// 工具栏状态提示（4 秒后自动淡出）
+function setExportStatus(text, tone) {
+    const el = document.getElementById('exportStatusText');
+    if (!el) return;
+    const tones = { ok: 'text-blue-600', warn: 'text-amber-600', err: 'text-red-600', info: 'text-gray-500' };
+    // 布局类需与 index.html 中 #exportStatusText 保持一致（ml-auto/truncate），否则会被覆盖导致右对齐失效
+    el.className = 'ml-auto min-w-0 max-w-[46ch] truncate text-xs leading-snug ' + (tones[tone] || tones.info);
+    el.textContent = text || '';
+    if (exportDirStatusTimer) clearTimeout(exportDirStatusTimer);
+    exportDirStatusTimer = setTimeout(function () { el.classList.add('hidden'); el.textContent = ''; }, 4000);
+}
+
+// 打开目录选择器新增目标目录
+async function addExportDir() {
+    if (!isFsAccessSupported()) {
+        alert('当前浏览器环境不支持选择文件夹（需 Chrome/Edge 且通过 http://localhost 打开）。\n导出将继续保存到系统下载目录。');
+        return null;
+    }
+    const btn = document.getElementById('addExportDirBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '选择中…'; }
+    try {
+        let handle = null;
+        try {
+            handle = await window.showDirectoryPicker({ id: 'dca-export-dir', mode: 'readwrite' });
+        } catch (err) {
+            if (err && err.name === 'AbortError') return null;         // 用户取消：静默
+            // 部分实现不认 id/mode 选项，退回无参调用
+            try { handle = await window.showDirectoryPicker(); }
+            catch (err2) { if (err2 && err2.name === 'AbortError') return null; throw err2; }
+        }
+        if (!handle) return null;
+
+        await loadExportDirs(true);
+        // 去重：同一文件夹（isSameEntry）已在列表则不重复登记
+        for (let i = 0; i < exportDirsCache.length; i++) {
+            const r = exportDirsCache[i];
+            try {
+                if (r.handle && typeof r.handle.isSameEntry === 'function' && await r.handle.isSameEntry(handle)) {
+                    setExportStatus('该目录已在列表中：' + r.name, 'warn');
+                    return r;
+                }
+            } catch (e) { /* 旧句柄失效，忽略 */ }
+        }
+        const rec = {
+            name: handle.name,
+            handle: handle,
+            isDefault: exportDirsCache.length === 0 ? 1 : 0,   // 第一个自动设为默认（存 0/1，索引不支持布尔）
+            addedAt: Date.now()
+        };
+        rec.id = await db.exportDirs.add(rec);
+        await loadExportDirs(true);
+        renderExportDirList();
+        refreshExportDirButtonLabel();
+        setExportStatus('已添加目录：' + rec.name + (rec.isDefault ? '（已设为默认）' : ''), 'ok');
+        return rec;
+    } catch (e) {
+        console.warn('[导出目录] 添加失败', e);
+        alert('添加目录失败：' + ((e && e.message) ? e.message : e));
+        return null;
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '+ 添加目录'; }
+    }
+}
+
+// 切换默认目录（同时只允许一个默认）
+async function setDefaultExportDir(id) {
+    id = Number(id);
+    try {
+        await db.transaction('rw', db.exportDirs, async function () {
+            await db.exportDirs.toCollection().modify(function (r) { r.isDefault = 0; });
+            await db.exportDirs.update(id, { isDefault: 1 });
+        });
+    } catch (e) {
+        console.warn('[导出目录] 设置默认失败', e);
+        alert('设置默认目录失败：' + ((e && e.message) ? e.message : e));
+        return;
+    }
+    await loadExportDirs(true);
+    renderExportDirList();
+    refreshExportDirButtonLabel();
+    const def = getDefaultExportDir();
+    setExportStatus('默认目录已切换为：' + (def ? def.name : '未设置'), 'ok');
+}
+
+// 移除目录（只删授权记录，不动磁盘文件）
+async function removeExportDir(id) {
+    id = Number(id);
+    const rec = (exportDirsCache || []).filter(function (r) { return r.id === id; })[0];
+    if (!rec) return;
+    if (!confirm('从列表中移除目录「' + rec.name + '」？\n（仅移除授权记录，不会删除磁盘上的文件）')) return;
+    try {
+        await db.exportDirs.delete(id);
+    } catch (e) {
+        console.warn('[导出目录] 移除失败', e);
+        alert('移除目录失败：' + ((e && e.message) ? e.message : e));
+        return;
+    }
+    await loadExportDirs(true);
+    // 移除的是默认目录（或原本没有默认标记）时，自动把列表第一个设为默认
+    const stillHasDefault = exportDirsCache.some(function (r) { return r.isDefault == 1; });
+    if (!stillHasDefault && exportDirsCache.length > 0) {
+        try { await db.exportDirs.update(exportDirsCache[0].id, { isDefault: 1 }); } catch (e) { console.warn('[导出目录] 回填默认失败', e); }
+        await loadExportDirs(true);
+    }
+    renderExportDirList();
+    refreshExportDirButtonLabel();
+    const def = getDefaultExportDir();
+    setExportStatus('已移除：' + rec.name + (def ? '；当前默认：' + def.name : '；导出将保存到系统下载目录'), 'info');
+}
+
+// 目录写权限：先用 queryPermission 查询，失效时在用户手势内申请
+async function ensureDirPermission(handle, interactive) {
+    if (!handle) return false;
+    if (typeof handle.queryPermission !== 'function' || typeof handle.requestPermission !== 'function') return true;
+    try {
+        const opts = { mode: 'readwrite' };
+        if ((await handle.queryPermission(opts)) === 'granted') return true;
+        if (!interactive) return false;
+        return (await handle.requestPermission(opts)) === 'granted';
+    } catch (e) {
+        console.warn('[导出目录] 权限检查失败', e);
+        return false;
+    }
+}
+
+// 在导出按钮点击的最前排申请权限（requestPermission 必须在用户手势链路内）
+// 返回：目录记录（可用） / { name, handle: null }（不可写，调用方降级下载） / null（未设置目录）
+async function prepareTargetDir() {
+    if (!exportDirsLoaded) { try { await loadExportDirs(); } catch (e) { /* ignore */ } }
+    const def = getDefaultExportDir();
+    if (!def || !def.handle) return def ? { name: def.name, handle: null } : null;
+    if (!isFsAccessSupported()) return { name: def.name, handle: null };
+    const ok = await ensureDirPermission(def.handle, true);
+    return ok ? def : { name: def.name, handle: null };
+}
+
+// 同名文件自动追加序号，最多探测 20 次，避免静默覆盖既有报告
+async function uniqueFileNameInDir(dirHandle, filename) {
+    const dot = filename.lastIndexOf('.');
+    const base = dot > 0 ? filename.slice(0, dot) : filename;
+    const ext = dot > 0 ? filename.slice(dot) : '';
+    let candidate = filename;
+    for (let n = 2; n <= 21; n++) {
+        let exists = true;
+        try { await dirHandle.getFileHandle(candidate); exists = true; }
+        catch (e) {
+            if (e && e.name === 'NotFoundError') exists = false;
+            else throw e;
+        }
+        if (!exists) return candidate;
+        candidate = base + ' (' + n + ')' + ext;
+    }
+    return base + '_' + Date.now() + ext;
+}
+
+// 传统下载（降级路径，行为与改造前一致）
+function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+}
+
+// 统一保存入口：优先写入目标目录，失败/不可用时回退下载
+// 返回 { mode: 'dir'|'download', filename, dirName, reason }
+async function saveBlobToTargetDir(blob, filename, dir) {
+    const target = (dir === undefined) ? getDefaultExportDir() : dir;
+    if (!target || !target.handle) {
+        downloadBlob(blob, filename);
+        return {
+            mode: 'download',
+            filename: filename,
+            dirName: (target && target.name) ? target.name : null,
+            reason: isFsAccessSupported() ? ((target && target.name) ? 'no-permission' : 'no-dir') : 'unsupported'
+        };
+    }
+    try {
+        if (!(await ensureDirPermission(target.handle, true))) throw new Error('目录写入权限未授予');
+        const finalName = await uniqueFileNameInDir(target.handle, filename);
+        const fileHandle = await target.handle.getFileHandle(finalName, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return { mode: 'dir', filename: finalName, dirName: target.name };
+    } catch (e) {
+        console.warn('[导出目录] 写入失败，回退为下载', e);
+        downloadBlob(blob, filename);
+        return { mode: 'download', filename: filename, dirName: target.name, reason: 'error', error: e };
+    }
+}
+
+// 导出结果提示：成功提示目录名，降级提示下载目录
+function notifyExportResult(res, label) {
+    label = label || '文件';
+    if (res && res.mode === 'dir') {
+        setExportStatus('✅ ' + label + '已保存到「' + res.dirName + '」：' + res.filename, 'ok');
+        return;
+    }
+    if (res) {
+        if (res.dirName) setExportStatus('⚠️ 目标目录不可写，' + label + '已改为下载：' + res.filename, 'warn');
+        else if (res.reason === 'unsupported') setExportStatus('⚠️ 当前环境不支持写入文件夹，' + label + '已保存到系统下载目录：' + res.filename, 'warn');
+        else setExportStatus('⬇️ ' + label + '已保存到系统下载目录：' + res.filename, 'info');
+    }
+}
+
+// 渲染目录列表
+function renderExportDirList() {
+    const box = document.getElementById('exportDirList');
+    if (!box) return;
+    box.innerHTML = '';
+    const list = exportDirsCache || [];
+    if (list.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'rounded-lg border border-dashed border-gray-300 bg-gray-50 px-4 py-6 text-center text-xs text-gray-400';
+        empty.textContent = '尚未添加目录，导出将保存到系统下载目录';
+        box.appendChild(empty);
+        return;
+    }
+    list.forEach(function (rec) {
+        const isDef = rec.isDefault == 1;
+        const row = document.createElement('div');
+        row.className = 'flex items-center gap-3 rounded-lg border px-3 py-2 transition-colors duration-150 ' +
+            (isDef ? 'bg-blue-50 border-blue-300' : 'bg-white border-gray-200 hover:bg-gray-50');
+        if (isDef) row.style.borderLeft = '3px solid #2563EB';
+
+        const nameWrap = document.createElement('div');
+        nameWrap.className = 'flex items-center gap-2 min-w-0 flex-1';
+        const icon = document.createElement('span');
+        icon.textContent = '📁';
+        const name = document.createElement('span');
+        name.className = 'text-sm text-gray-700 truncate';
+        name.textContent = rec.name;
+        name.title = rec.name;
+        nameWrap.appendChild(icon);
+        nameWrap.appendChild(name);
+        if (isDef) {
+            const badge = document.createElement('span');
+            badge.className = 'px-2 py-0.5 rounded-full bg-blue-600 text-white text-xs';
+            badge.textContent = '默认';
+            nameWrap.appendChild(badge);
+        }
+        row.appendChild(nameWrap);
+
+        if (!isDef) {
+            const setBtn = document.createElement('button');
+            setBtn.className = 'text-xs px-2 py-1 rounded border border-blue-200 text-blue-600 hover:bg-blue-50 transition';
+            setBtn.textContent = '设为默认';
+            setBtn.addEventListener('click', function () { setDefaultExportDir(rec.id); });
+            row.appendChild(setBtn);
+        }
+        const delBtn = document.createElement('button');
+        delBtn.className = 'text-xs px-2 py-1 rounded border border-red-200 text-red-500 hover:bg-red-50 transition';
+        delBtn.textContent = '移除';
+        delBtn.addEventListener('click', function () { removeExportDir(rec.id); });
+        row.appendChild(delBtn);
+        box.appendChild(row);
+    });
+}
+
+// 工具栏按钮上的默认目录名
+function refreshExportDirButtonLabel() {
+    const el = document.getElementById('exportDirBtnName');
+    if (!el) return;
+    const def = getDefaultExportDir();
+    el.textContent = def ? def.name : '未设置';
+    el.title = def ? ('导出保存到：' + def.name) : '尚未设置目标目录';
+}
+
+// 环境提示 + 不支持时禁用「添加目录」
+function refreshExportDirEnvHint() {
+    const hint = document.getElementById('exportDirEnvHint');
+    const addBtn = document.getElementById('addExportDirBtn');
+    const supported = isFsAccessSupported();
+    if (hint) hint.textContent = supported ? '' : '当前环境不支持直接写入文件夹（需 Chrome/Edge 且通过 http://localhost 打开），导出将保存到系统下载目录';
+    if (addBtn) {
+        addBtn.disabled = !supported;
+        addBtn.classList.toggle('opacity-50', !supported);
+        addBtn.classList.toggle('cursor-not-allowed', !supported);
+    }
+}
+
+function toggleExportDirPanel(force) {
+    const panel = document.getElementById('exportDirPanel');
+    if (!panel) return;
+    const show = (typeof force === 'boolean') ? force : panel.classList.contains('hidden');
+    panel.classList.toggle('hidden', !show);
+    if (show) { renderExportDirList(); refreshExportDirEnvHint(); }
+}
+
+// 初始化：读取目录列表并刷新界面（不主动申请权限，避免首屏弹窗）
+async function initExportDirUI() {
+    try { await loadExportDirs(true); } catch (e) { /* ignore */ }
+    renderExportDirList();
+    refreshExportDirButtonLabel();
+    refreshExportDirEnvHint();
+}
+
 // 导出项目（打包全部基准）
 async function exportProject() {
+    // 在用户手势链路最前端申请目标目录写权限，避免后续数据处理消耗瞬时激活
+    const targetDir = await prepareTargetDir();
     const benchmarks = await db.benchmarks.toArray();
     const snap = {
         version: REPORT_VERSION,
@@ -94,13 +429,12 @@ async function exportProject() {
         valuationState: collectValuationState()
     };
     const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '回测项目_' + formatDate(new Date()) + '.json';
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
-    alert('项目已导出（含全部基准数据）');
+    const res = await saveBlobToTargetDir(blob, '回测项目_' + formatDate(new Date()) + '.json', targetDir);
+    notifyExportResult(res, '项目');
+    const where = (res.mode === 'dir')
+        ? ('目标目录「' + res.dirName + '」')
+        : '系统下载目录';
+    alert('项目已导出（含全部基准数据）\n保存位置：' + where + '\n文件名：' + res.filename);
 }
 
 // 导入项目（基准 id 重映射 + 自动回测）
@@ -605,6 +939,8 @@ async function exportReportHTML() {
     if (currentMode === 'sc') { await exportScReportHTML(); return; }
     if (currentMode === 'valuation') { await exportValuationReportHTML(); return; }
     if (!backtestResult.dates || backtestResult.dates.length === 0) { alert('请先运行回测再导出报告'); return; }
+    // 在用户手势链路最前端申请目标目录写权限
+    const targetDir = await prepareTargetDir();
     const reportData = {
         dates: backtestResult.dates.map(function (d) { return formatDate(d); }),
         assets: backtestResult.assets,
@@ -888,18 +1224,19 @@ async function exportReportHTML() {
         '</html>';
 
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '回测报告_' + startD + '_' + endD + '.html';
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
+    const res = await saveBlobToTargetDir(blob, '回测报告_' + startD + '_' + endD + '.html', targetDir);
+    notifyExportResult(res, '回测报告');
+    if (res.mode === 'download' && (res.reason === 'error' || res.reason === 'no-permission')) {
+        alert('目标目录不可写，回测报告已保存到系统下载目录：\n' + res.filename);
+    }
 }
 
 // 导出「定投策略比较」HTML 报告（投资净值曲线，资金加权，起点=1.0）
 async function exportScReportHTML() {
     if (!scResults || scResults.length === 0) { alert('请先运行策略比较再导出报告'); return; }
     if (!scChart) { alert('请先运行策略比较再导出报告'); return; }
+    // 在用户手势链路最前端申请目标目录写权限
+    const targetDir = await prepareTargetDir();
 
     // 序列化必要的原始数据（与当前主页面净值曲线口径一致）
     const scRaw = {
@@ -1354,18 +1691,19 @@ async function exportScReportHTML() {
         '</html>';
 
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '策略比较报告_' + dateStr + '.html';
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
+    const res = await saveBlobToTargetDir(blob, '策略比较报告_' + dateStr + '.html', targetDir);
+    notifyExportResult(res, '策略比较报告');
+    if (res.mode === 'download' && (res.reason === 'error' || res.reason === 'no-permission')) {
+        alert('目标目录不可写，策略比较报告已保存到系统下载目录：\n' + res.filename);
+    }
 }
 
 // 导出「指数估值比较」HTML 报告（单指数点位图 + 双指数比值图，Chart.js 内联，纯离线）
 async function exportValuationReportHTML() {
     const benchmarksAll = await db.benchmarks.toArray();
     if (benchmarksAll.length === 0) { alert('无基准数据，无法导出估值报告'); return; }
+    // 在用户手势链路最前端申请目标目录写权限
+    const targetDir = await prepareTargetDir();
     const benchmarksData = benchmarksAll.map(function (b) { return { id: b.id, name: b.name, data: b.data }; });
     const vs = collectValuationState();
     const dateStr = formatDate(new Date());
@@ -1433,12 +1771,11 @@ async function exportValuationReportHTML() {
         '</html>';
 
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '估值报告_' + dateStr + '.html';
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
+    const res = await saveBlobToTargetDir(blob, '估值报告_' + dateStr + '.html', targetDir);
+    notifyExportResult(res, '估值报告');
+    if (res.mode === 'download' && (res.reason === 'error' || res.reason === 'no-permission')) {
+        alert('目标目录不可写，估值报告已保存到系统下载目录：\n' + res.filename);
+    }
 }
 
 // 估值报告内嵌脚本：在报告页内独立运行，复用主工具的估值算法

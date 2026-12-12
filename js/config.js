@@ -23,6 +23,9 @@ let backtestResult = { dates: [], assets: [], holdAssets: [], netValues: [] };
 const db = new Dexie('BenchmarkDB');
 db.version(1).stores({ benchmarks: '++id, name' });
 db.version(2).stores({ benchmarks: '++id, name', funds: 'code' });  // 新增 funds 表：本地基金持久化
+// v3 新增 exportDirs 表：导出目标目录（FileSystemDirectoryHandle 只能存 IndexedDB）
+// 记录结构：{ id, name, handle, isDefault: 0|1, addedAt }
+db.version(3).stores({ benchmarks: '++id, name', funds: 'code', exportDirs: '++id, name, isDefault' });
 let currentBenchmarkId = null;
 let compositeWeights = {}; // 临时存储各基准权重 { benchmarkId: weight }
 

@@ -10,6 +10,14 @@ document.getElementById('importProjectBtn').addEventListener('click', function (
 document.getElementById('importProjectFile').addEventListener('change', function (e) { const f = e.target.files[0]; if (f) importProject(f); e.target.value = ''; });
 document.getElementById('reportHtmlBtn').addEventListener('click', exportReportHTML);
 
+// 导出目标目录管理：展开/收起面板、添加目录
+document.getElementById('exportDirBtn')?.addEventListener('click', function () { toggleExportDirPanel(); });
+document.getElementById('exportDirCloseBtn')?.addEventListener('click', function () { toggleExportDirPanel(false); });
+document.getElementById('addExportDirBtn')?.addEventListener('click', function () { addExportDir(); });
+
+// 初始化目标目录列表（只读渲染，不主动申请权限）
+if (typeof initExportDirUI === 'function') initExportDirUI();
+
 // 初始化默认模式：进入页面即只显示「模拟组合回测」，隐藏「定投策略比较」
 setMode('combo');
 
